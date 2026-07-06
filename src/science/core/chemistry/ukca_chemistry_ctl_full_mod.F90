@@ -362,9 +362,10 @@ IF (uph2so4inaer == 1) THEN
   ! H2SO4 will be updated in MODE, so store old value here
   IF (ukca_config%l_fix_ukca_h2so4_ystore) THEN
      ! primary array passed is zftr, so save this, NOT y
-    ystore(:) = zftr(:,istore_h2so4)
-  ELSE
-    ystore(:) = y(:,nn_h2so4)
+    ystore(:,:,:) = full_zftr(:,:,:,istore_h2so4)
+  ELSE IF (.NOT. chunking_enabled) THEN
+    ! Preserve non-fixed behaviour when chunking is disabled
+    ystore(:,:,:) = RESHAPE(y(:,nn_h2so4), [row_length,rows,model_levels])
   END IF
 END IF
 
@@ -380,9 +381,93 @@ END IF
 ! taken to avoid data races where two different threads are computing the
 ! same grid point at the same time.
 
-CALL asad_cdrive(zftr, pres, temp, zq, co2_1d, cloud_frac, qcl, ix, jy, k,     &
-                 zdryrt2, zwetrt, rc_het, zprt1d, tot_n_pnts, have_nat,        &
-                 stratflag, H_plus)
+! 3D chunking loop
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) COLLAPSE(3)                  &
+!$OMP PRIVATE(zi, ze, zs, zo, yi, ye, ys, yo, xi, xe, xs, xo,                  &
+!$OMP         chunk_zftr, chunk_dpd, chunk_dpw, chunk_fpsc1, chunk_fpsc2,      &
+!$OMP         chunk_prk, chunk_y, chunk_sphno3, chunk_tnd, chunk_rk)           &
+!$OMP SHARED(chunk_n_pnts, chunk_n_x, chunk_n_y, chunk_n_z, model_levels,      &
+!$OMP        rows, row_length, jpspec, full_sph2o, full_za, full_y, full_dpd,  &
+!$OMP        full_dpw, full_fpsc1, full_fpsc2, full_prk, full_sphno3,          &
+!$OMP        full_tnd, full_rk, pres, temp, zq, co2_tmp, cloud_frac, qcl,      &
+!$OMP        zdryrt2, zwetrt, zprt, rc_het, have_nat, stratflag, H_plus,       &
+!$OMP        zftr, full_zftr, ix, jy, k)
+DO zi = 1, model_levels, chunk_n_z
+  DO yi = 1, rows, chunk_n_y
+    DO xi = 1, row_length, chunk_n_x
+      ! Chunk start, end, and offset in Z dimension
+      ze = MIN(model_levels, zi + (chunk_n_z - 1))
+      zs = ze - chunk_n_z + 1
+      zo = zi - zs + 1
+
+      ! Chunk start, end, and offset in Y dimension
+      ye = MIN(rows, yi + (chunk_n_y - 1))
+      ys = ye - chunk_n_y + 1
+      yo = yi - ys + 1
+
+      ! Chunk start, end, and offset in X dimension
+      xe = MIN(row_length, xi + (chunk_n_x - 1))
+      xs = xe - chunk_n_x + 1
+      xo = xi - xs + 1
+
+      ! Copy from full-domain arrays to ASAD module variables
+      sph2o(:) = RESHAPE(full_sph2o(xs:xe,ys:ye,zs:ze), SHAPE(sph2o))
+      za(:) = RESHAPE(full_za(xs:xe,ys:ye,zs:ze), SHAPE(za))
+      chunk_zftr(:,:,:,:) = full_zftr(xs:xe,ys:ye,zs:ze,:)
+
+      CALL asad_cdrive(                                                        &
+        chunk_zftr,                                                            &
+        pres(xs:xe,ys:ye,zs:ze),                                               &
+        temp(xs:xe,ys:ye,zs:ze),                                               &
+        zq(xs:xe,ys:ye,zs:ze),                                                 &
+        co2_tmp(xs:xe,ys:ye,zs:ze),                                            &
+        cloud_frac(xs:xe,ys:ye,zs:ze),                                         &
+        qcl(xs:xe,ys:ye,zs:ze),                                                &
+        ix,                                                                    &
+        jy,                                                                    &
+        k,                                                                     &
+        zdryrt2(xs:xe,ys:ye,zs:ze,:),                                          &
+        zwetrt(xs:xe,ys:ye,zs:ze,:),                                           &
+        rc_het(xs:xe,ys:ye,zs:ze,:),                                           &
+        zprt(xs:xe,ys:ye,zs:ze,:),                                             &
+        chunk_n_pnts,                                                          &
+        have_nat(xs:xe,ys:ye,zs:ze),                                           &
+        stratflag(xs:xe,ys:ye,zs:ze),                                          &
+        H_plus(xs:xe,ys:ye,zs:ze))
+
+      ! Copy from ASAD module variables to full-domain arrays
+      zftr(xi:xe,yi:ye,zi:ze,:) = chunk_zftr(xo:,yo:,zo:,:)
+
+      chunk_dpd(:,:,:,:) = RESHAPE(dpd, SHAPE(chunk_dpd))
+      full_dpd(xi:xe,yi:ye,zi:ze,:) = chunk_dpd(xo:,yo:,zo:,:)
+
+      chunk_dpw(:,:,:,:) = RESHAPE(dpw, SHAPE(chunk_dpw))
+      full_dpw(xi:xe,yi:ye,zi:ze,:) = chunk_dpw(xo:,yo:,zo:,:)
+
+      chunk_fpsc1(:,:,:) = RESHAPE(fpsc1, SHAPE(chunk_fpsc1))
+      full_fpsc1(xi:xe,yi:ye,zi:ze) = chunk_fpsc1(xo:,yo:,zo:)
+
+      chunk_fpsc2(:,:,:) = RESHAPE(fpsc2, SHAPE(chunk_fpsc2))
+      full_fpsc2(xi:xe,yi:ye,zi:ze) = chunk_fpsc2(xo:,yo:,zo:)
+
+      chunk_prk(:,:,:,:) = RESHAPE(prk, SHAPE(chunk_prk))
+      full_prk(xi:xe,yi:ye,zi:ze,:) = chunk_prk(xo:,yo:,zo:,:)
+
+      chunk_y(:,:,:,:) = RESHAPE(y, SHAPE(chunk_y))
+      full_y(xi:xe,yi:ye,zi:ze,:) = chunk_y(xo:,yo:,zo:,:)
+
+      chunk_sphno3(:,:,:) = RESHAPE(sphno3, SHAPE(chunk_sphno3))
+      full_sphno3(xi:xe,yi:ye,zi:ze) = chunk_sphno3(xo:,yo:,zo:)
+
+      chunk_tnd(:,:,:) = RESHAPE(tnd, SHAPE(chunk_tnd))
+      full_tnd(xi:xe,yi:ye,zi:ze) = chunk_tnd(xo:,yo:,zo:)
+
+      chunk_rk(:,:,:,:) = RESHAPE(rk, SHAPE(chunk_rk))
+      full_rk(xi:xe,yi:ye,zi:ze,:) = chunk_rk(xo:,yo:,zo:,:)
+    END DO
+  END DO
+END DO
+!$OMP END PARALLEL DO
 
 IF (ukca_config%l_ukca_het_psc) THEN
   ! Save MMR of NAT PSC particles into 3-D array for PSC sedimentation.
@@ -572,6 +657,12 @@ DO l = 1, dim_ntp
 END DO
 !$OMP END DO
 !$OMP END PARALLEL
+
+! Preserve non-fixed behaviour when chunking is disabled
+IF (.NOT. ukca_config%l_fix_ukca_h2so4_ystore .AND.                            &
+    .NOT. chunking_enabled) THEN
+  y(:,:) = RESHAPE(full_y, [tot_n_pnts,jpspec])
+END IF
 
 IF (lhook) CALL dr_hook(ModuleName//':'//RoutineName,zhook_out,zhook_handle)
 RETURN
